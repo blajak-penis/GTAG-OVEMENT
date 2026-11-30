@@ -1,0 +1,249 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GTag WebXR</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#000;font-family:system-ui,sans-serif}
+  canvas{display:block}
+  #hud{position:fixed;left:8px;bottom:8px;width:min(340px,92vw);color:#fff;font-size:13px;z-index:5}
+  #log{max-height:160px;overflow:auto;background:rgba(0,0,0,.45);padding:6px;border-radius:8px;margin-bottom:6px}
+  #log div{margin:2px 0;word-break:break-word}
+  #row{display:flex;gap:6px}
+  #msg{flex:1;padding:8px;border-radius:8px;border:0}
+  #status{position:fixed;top:8px;left:8px;color:#fff;background:rgba(0,0,0,.5);padding:4px 8px;border-radius:8px;font-size:12px;z-index:5}
+</style>
+</head>
+<body>
+<div id="status">connecting…</div>
+<div id="hud"><div id="log"></div><div id="row"><input id="msg" placeholder="chat…" maxlength="200"></div></div>
+
+<script type="importmap">
+{"imports":{
+  "three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+}}
+</script>
+<script type="module">
+import * as THREE from "three";
+import { VRButton } from "three/addons/webxr/VRButton.js";
+
+const S = 0.28; // studs -> meters
+const myId = Math.random().toString(36).slice(2, 10);
+let myName = localStorage.getItem("gtagName") || prompt("Your name?") || "Player" + (Math.random() * 99 | 0);
+localStorage.setItem("gtagName", myName);
+
+// ---------- scene ----------
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87b8e8);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x556677, 1.1));
+const sun = new THREE.DirectionalLight(0xffffff, 1.2); sun.position.set(30, 80, 20); scene.add(sun);
+
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 3000);
+const rig = new THREE.Group(); rig.add(camera); scene.add(rig);
+camera.position.y = 1.6;
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+addEventListener("resize", () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ---------- roblox parts ----------
+const geos = [
+  new THREE.BoxGeometry(1, 1, 1),
+  new THREE.SphereGeometry(0.5, 16, 12),
+  new THREE.CylinderGeometry(0.5, 0.5, 1, 16).rotateZ(Math.PI / 2),
+];
+const mats = new Map();
+function mat(hex, tr) {
+  const k = hex + tr;
+  if (!mats.has(k)) mats.set(k, new THREE.MeshLambertMaterial({
+    color: "#" + hex, transparent: tr > 0, opacity: 1 - tr,
+  }));
+  return mats.get(k);
+}
+const objs = new Map();
+const M = new THREE.Matrix4(), V = new THREE.Vector3();
+
+// entry: [id,shape,sx,sy,sz, x,y,z, r00,r01,r02,r10,r11,r12,r20,r21,r22, hex, transp]
+function upsert(e) {
+  let o = objs.get(e[0]);
+  if (!o || o.userData.shape !== e[1]) {
+    if (o) scene.remove(o);
+    o = new THREE.Mesh(geos[e[1]] || geos[0], mat(e[17], e[18]));
+    o.matrixAutoUpdate = false; o.userData.shape = e[1];
+    scene.add(o); objs.set(e[0], o);
+  } else o.material = mat(e[17], e[18]);
+  M.set(e[8], e[9], e[10], e[5] * S,
+        e[11], e[12], e[13], e[6] * S,
+        e[14], e[15], e[16], e[7] * S,
+        0, 0, 0, 1);
+  o.matrix.copy(M).scale(V.set(e[2] * S, e[3] * S, e[4] * S));
+  o.matrixWorldNeedsUpdate = true;
+}
+function remove(id) { const o = objs.get(id); if (o) { scene.remove(o); objs.delete(id); } }
+
+// ---------- remote web players ----------
+const remotes = new Map();
+function label(text) {
+  const c = document.createElement("canvas"); c.width = 256; c.height = 64;
+  const g = c.getContext("2d"); g.fillStyle = "rgba(0,0,0,.55)"; g.fillRect(0, 0, 256, 64);
+  g.fillStyle = "#fff"; g.font = "36px sans-serif"; g.textAlign = "center"; g.fillText(text, 128, 44);
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c) }));
+  s.scale.set(0.5, 0.125, 1); s.position.y = 0.25; return s;
+}
+function remote(id, name) {
+  let r = remotes.get(id);
+  if (r) return r;
+  const col = new THREE.Color().setHSL(Math.random(), .7, .55);
+  const m = new THREE.MeshLambertMaterial({ color: col });
+  r = { head: new THREE.Mesh(new THREE.SphereGeometry(.12, 12, 10), m),
+        l: new THREE.Mesh(new THREE.SphereGeometry(.05, 8, 6), m),
+        r: new THREE.Mesh(new THREE.SphereGeometry(.05, 8, 6), m) };
+  r.head.add(label(name || "Player"));
+  scene.add(r.head, r.l, r.r); remotes.set(id, r); return r;
+}
+
+// ---------- chat ----------
+const logEl = document.getElementById("log");
+const lines = [];
+function addLine(m) {
+  const d = document.createElement("div");
+  d.textContent = m.n + ": " + m.t; d.style.color = m.src === "roblox" ? "#ffd75e" : "#9fd4ff";
+  logEl.appendChild(d); logEl.scrollTop = 1e9;
+  lines.push(m.n + ": " + m.t); if (lines.length > 12) lines.shift();
+  drawPanel();
+}
+function sendChat(t) {
+  fetch("/chat", { method: "POST", body: JSON.stringify({ name: myName, text: t }) });
+}
+const msgEl = document.getElementById("msg");
+msgEl.addEventListener("keydown", (e) => {
+  e.stopPropagation();
+  if (e.key === "Enter" && msgEl.value.trim()) { sendChat(msgEl.value); msgEl.value = ""; }
+});
+
+// VR chat panel (on left controller): A/X = send quick phrase, B/Y = next phrase
+const phrases = ["hi!", "gg", "tag me", "nice", "lol", "follow me", "wait up", "bye!"];
+let pi = 0;
+const pc = document.createElement("canvas"); pc.width = 512; pc.height = 384;
+const ptex = new THREE.CanvasTexture(pc);
+const panel = new THREE.Mesh(new THREE.PlaneGeometry(0.32, 0.24),
+  new THREE.MeshBasicMaterial({ map: ptex, transparent: true }));
+panel.position.set(0, 0.08, -0.02); panel.rotation.x = -1.0;
+function drawPanel() {
+  const g = pc.getContext("2d");
+  g.fillStyle = "rgba(0,0,0,.65)"; g.fillRect(0, 0, 512, 384);
+  g.fillStyle = "#fff"; g.font = "22px sans-serif";
+  lines.slice(-10).forEach((l, i) => g.fillText(l.slice(0, 40), 10, 28 + i * 28));
+  g.fillStyle = "#ffd75e"; g.fillText("[B] next  [A] send: " + phrases[pi], 10, 372);
+  ptex.needsUpdate = true;
+}
+drawPanel();
+
+const ctrls = [0, 1].map((i) => {
+  const c = renderer.xr.getController(i);
+  c.addEventListener("connected", (ev) => { c.userData.hand = ev.data.handedness; if (ev.data.handedness === "left") c.add(panel); });
+  const ball = new THREE.Mesh(new THREE.SphereGeometry(.03, 8, 6), new THREE.MeshBasicMaterial({ color: 0xff5555 }));
+  c.add(ball); rig.add(c); return c;
+});
+
+// ---------- network ----------
+const statusEl = document.getElementById("status");
+let spawned = false;
+const es = new EventSource("/events");
+es.onopen = () => statusEl.textContent = "connected";
+es.onerror = () => statusEl.textContent = "reconnecting…";
+es.addEventListener("full", (e) => { objs.forEach((_, id) => remove(id)); JSON.parse(e.data).forEach(upsert); });
+es.addEventListener("delta", (e) => { const d = JSON.parse(e.data); d.u.forEach(upsert); d.d.forEach(remove); });
+es.addEventListener("history", (e) => JSON.parse(e.data).forEach(addLine));
+es.addEventListener("chat", (e) => addLine(JSON.parse(e.data)));
+es.addEventListener("host", (e) => {
+  const h = JSON.parse(e.data);
+  statusEl.textContent = (Date.now() - h.last < 5000 ? "host: " + h.name : "host offline");
+  if (!spawned && h.last) {
+    spawned = true;
+    rig.position.set(h.head[0] * S + 0.8, (h.head[1] - 3.4) * S, h.head[2] * S);
+  }
+});
+es.addEventListener("pose", (e) => {
+  const p = JSON.parse(e.data); if (p.id === myId) return;
+  const r = remote(p.id, p.name);
+  r.head.position.fromArray(p.h); r.l.position.fromArray(p.l); r.r.position.fromArray(p.r);
+});
+es.addEventListener("leave", (e) => {
+  const r = remotes.get(JSON.parse(e.data)); if (!r) return;
+  scene.remove(r.head, r.l, r.r); remotes.delete(JSON.parse(e.data));
+});
+
+setInterval(() => {
+  const h = new THREE.Vector3(), l = new THREE.Vector3(), r = new THREE.Vector3();
+  camera.getWorldPosition(h);
+  ctrls[0].getWorldPosition(l); ctrls[1].getWorldPosition(r);
+  if (!renderer.xr.isPresenting) { l.copy(h); r.copy(h); }
+  fetch("/pose", { method: "POST", body: JSON.stringify({ id: myId, name: myName, h: h.toArray(), l: l.toArray(), r: r.toArray() }) });
+}, 100);
+
+// ---------- movement ----------
+const keys = {};
+addEventListener("keydown", (e) => keys[e.code] = true);
+addEventListener("keyup", (e) => keys[e.code] = false);
+let drag = false, px = 0, py = 0;
+addEventListener("pointerdown", (e) => { if (e.target === renderer.domElement) { drag = true; px = e.clientX; py = e.clientY; } });
+addEventListener("pointerup", () => drag = false);
+addEventListener("pointermove", (e) => {
+  if (!drag || renderer.xr.isPresenting) return;
+  rig.rotation.y -= (e.clientX - px) * 0.004;
+  camera.rotation.x = Math.max(-1.4, Math.min(1.4, camera.rotation.x - (e.clientY - py) * 0.004));
+  px = e.clientX; py = e.clientY;
+});
+
+const fwd = new THREE.Vector3(), side = new THREE.Vector3(), UP = new THREE.Vector3(0, 1, 0);
+const prevBtn = {};
+let last = performance.now();
+
+function move(f, s, dt, speed) {
+  camera.getWorldDirection(fwd); fwd.y = 0; fwd.normalize();
+  side.crossVectors(fwd, UP);
+  rig.position.addScaledVector(fwd, f * speed * dt).addScaledVector(side, s * speed * dt);
+}
+
+renderer.setAnimationLoop(() => {
+  const now = performance.now(), dt = Math.min((now - last) / 1000, 0.1); last = now;
+
+  if (renderer.xr.isPresenting) {
+    const sess = renderer.xr.getSession();
+    for (const src of sess.inputSources) {
+      const gp = src.gamepad; if (!gp) continue;
+      const hd = src.handedness;
+      if (hd === "left") move(-gp.axes[3] || 0, gp.axes[2] || 0, dt, 4);
+      if (hd === "right") {
+        const x = gp.axes[2] || 0;
+        if (Math.abs(x) > 0.7 && !prevBtn.turn) {
+          prevBtn.turn = true;
+          const a = -Math.sign(x) * Math.PI / 6, pv = camera.getWorldPosition(new THREE.Vector3());
+          rig.position.sub(pv).applyAxisAngle(UP, a).add(pv); rig.rotation.y += a;
+        } else if (Math.abs(x) < 0.3) prevBtn.turn = false;
+      }
+      // A/X (4) = send, B/Y (5) = next phrase
+      const a = gp.buttons[4]?.pressed, b = gp.buttons[5]?.pressed;
+      if (a && !prevBtn[hd + "a"]) sendChat(phrases[pi]);
+      if (b && !prevBtn[hd + "b"]) { pi = (pi + 1) % phrases.length; drawPanel(); }
+      prevBtn[hd + "a"] = a; prevBtn[hd + "b"] = b;
+    }
+  } else {
+    const f = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0), s = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
+    if (f || s) move(f, s, dt, 5);
+  }
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
